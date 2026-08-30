@@ -4,10 +4,12 @@ import subprocess
 from pathlib import Path
 from dotenv import load_dotenv
 from openai import OpenAI
+import sys
 
 load_dotenv()
 API_KEY = os.getenv("OPENAI_API_KEY")
 MODEL_NAME = os.getenv("MODEL_NAME")
+BASE_URL = os.getenv("BASE_URL", "https://api.openai.com/v1")
 
 if not API_KEY or not MODEL_NAME:
     raise ValueError("请在.env中正确填写OPENAI_API_KEY和MODEL_NAME")
@@ -25,7 +27,12 @@ def safe_join(relative_path):
 
 WORKSPACE_DIR = os.getcwd()
 
-client = OpenAI(api_key=API_KEY)
+BASE_URL = os.getenv("BASE_URL", "https://api.openai.com/v1")
+
+client = OpenAI(
+    api_key=API_KEY,
+    base_url=BASE_URL
+)
 
 #定义工具
 TOOLS = [
@@ -131,3 +138,58 @@ def execute_tool(tool_name, params):
 
     else:
         return f"未知工具: {tool_name}"
+
+def agent_loop(user_task, max_iterations=15):
+    messages = [
+        {"role": "system",
+         "content": "你是一个编程助手。通过调用工具来完成用户交给你的编程任务。注意：每次只能调用一个工具，拿到结果后再决定下一步。"},
+        {"role": "user", "content": user_task}
+    ]
+    print(f"\n开始执行任务:{user_task}\n")
+    for i in range(max_iterations):
+        print(f"\n第{i+1}次迭代...")
+        # 调用模型
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=messages,
+            tools=TOOLS,
+            tool_choice="auto"  # 让模型自己决定是否调工具
+        )
+        assistant_msg = response.choices[0].message
+        messages.append(assistant_msg.model_dump())  # 加入历史
+
+        # 情况1：模型没有要求调用工具,认为任务完成
+        if not assistant_msg.tool_calls:
+            print("\n任务完成！最终回答:")
+            print(assistant_msg.content)
+            return
+
+        # 情况2：模型要求调用工具
+        for tool_call in assistant_msg.tool_calls:
+            tool_name = tool_call.function.name
+            try:
+                params = json.loads(tool_call.function.arguments)
+            except json.JSONDecodeError:
+                params = {}
+            print(f"调用工具: {tool_name}({params})")
+            # 执行工具
+            result = execute_tool(tool_name, params)
+            print(f"工具返回:\n{result[:200]}{'...' if len(result)>200 else ''}")
+            # 将工具执行结果塞回对话历史
+            messages.append({
+                "role": "tool",
+                "tool_call_id": tool_call.id,
+                "content": str(result)
+            })
+    print(f"\n达到最大迭代次数 {max_iterations}，任务可能未完成。")
+
+
+# ---------- 5. 启动入口 ----------
+if __name__ == "__main__":
+    # 支持命令行传参，也支持直接输入
+    if len(sys.argv) > 1:
+        task = " ".join(sys.argv[1:])
+    else:
+        task = input("请输入你的编程任务: ")
+
+    agent_loop(task)
